@@ -1,0 +1,554 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow">
+<title>Note cifrate</title>
+<style>
+  :root { color-scheme: light dark; --bordo: #8886; --accento: #2b6cb0; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.4 system-ui, sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 1.3em; margin: 0 0 12px; }
+  label { display: block; margin: 10px 0 4px; font-weight: 600; }
+  input[type=password], input[type=text] { width: 100%; padding: 10px; font-size: 16px; border: 1px solid var(--bordo); border-radius: 6px; background: transparent; color: inherit; }
+  .riga { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+  .piccolo { font-weight: 400; font-size: 0.9em; display: inline-flex; gap: 6px; align-items: center; margin: 0; }
+  .schede { display: flex; gap: 4px; margin-top: 18px; border-bottom: 1px solid var(--bordo); }
+  .schede button { border: 1px solid var(--bordo); border-bottom: none; border-radius: 6px 6px 0 0; background: transparent; color: inherit; }
+  .schede button[aria-selected=true] { background: var(--accento); color: #fff; border-color: var(--accento); }
+  button { padding: 10px 16px; font-size: 16px; border-radius: 6px; border: 1px solid var(--accento); background: var(--accento); color: #fff; cursor: pointer; }
+  button.secondario { background: transparent; color: inherit; border-color: var(--bordo); }
+  button:disabled { opacity: 0.5; cursor: default; }
+  textarea { width: 100%; min-height: 40vh; padding: 10px; font: 14px/1.35 ui-monospace, Consolas, monospace; border: 1px solid var(--bordo); border-radius: 6px; background: transparent; color: inherit; word-break: break-all; }
+  #stato { margin-top: 12px; padding: 10px; border-radius: 6px; background: #8881; min-height: 2.6em; white-space: pre-wrap; }
+  #stato.errore { background: #c003; }
+  #stato.ok { background: #0a03; }
+  .nota { margin: 4px 0 0; min-height: 1.3em; font-size: 0.9em; opacity: 0.8; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Note cifrate</h1>
+  <noscript><p id="noscript">La pagina funziona solo con gli script attivi. In Brave: icona del leone nella barra
+    dell'indirizzo → consenti gli script per questo sito.</p></noscript>
+
+  <label for="frase">Frase</label>
+  <input id="frase" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+  <p id="notaFrase" class="nota" role="status"></p>
+  <div class="riga">
+    <label class="piccolo"><input id="mostra" type="checkbox"> mostra la frase</label>
+    <button id="dimentica" class="secondario" hidden>Dimentica frase</button>
+  </div>
+  <div id="bloccoRipeti" hidden>
+    <label for="ripeti">Ripeti la frase</label>
+    <input id="ripeti" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+  </div>
+
+  <div class="schede" role="tablist">
+    <button id="schedaTesto" role="tab" aria-selected="true">Testo</button>
+    <button id="schedaFile" role="tab" aria-selected="false">File</button>
+  </div>
+
+  <section id="pannelloTesto">
+    <label for="testo">Testo</label>
+    <textarea id="testo" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+    <div class="riga">
+      <button id="incolla" class="secondario">Incolla</button>
+      <button id="decifra">Decifra</button>
+      <button id="cifra">Cifra</button>
+      <button id="copia" class="secondario">Copia</button>
+    </div>
+  </section>
+
+  <section id="pannelloFile" hidden>
+    <label for="file">File</label>
+    <input id="file" type="file">
+    <div class="riga">
+      <button id="cifraFile">Cifra</button>
+      <button id="decifraFile">Decifra</button>
+    </div>
+  </section>
+
+  <div id="stato" role="status"></div>
+</main>
+
+<script>
+// NC-CORE-START
+// Nucleo crittografico: lo stesso codice gira nella pagina e nella prova con Node (pagina/prova-pagina.mjs).
+// Testo: K = PBKDF2-SHA-256(frase normalizzata, SALE, 2.000.000), AES-256-GCM; uscita base64 di nonce | cifrato | tag;
+// testo in chiaro allungato con spazi a un multiplo di 1 KiB.
+// File: id casuale di 16 byte, poi blocchi da 1 MiB: nonce | cifrato | tag, con dati aggiuntivi id | indice | ultimo.
+// Il testo in chiaro a blocchi è: "NCN1" | lunghezza del nome (2 byte) | nome originale UTF-8 (al massimo 255 byte) |
+// contenuto (01/12). Un file senza questa testata è del formato precedente: nome sconosciuto.
+const NC = (() => {
+  const SALT = hexToBytes('6612da0cd7f101fc01ecd60a5b629db0');
+  const ITERATIONS = 2000000;
+  const PAD = 1024;
+  const CHUNK = 1048576;
+  const NONCE = 12, TAG = 16, FILE_ID = 16;
+  const NAME_MAGIC = [0x4E, 0x43, 0x4E, 0x31], NAME_MAX = 255;
+  const subtle = globalThis.crypto.subtle;
+  const utf8 = new TextEncoder();
+  const V_LINE = /^v=(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})Z?[ \t]*$/m;
+  const ANY_V_LINE = /^v=.*$/m;
+
+  function hexToBytes(h) {
+    const out = new Uint8Array(h.length / 2);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(h.substr(i * 2, 2), 16);
+    return out;
+  }
+  function bytesToHex(u8) {
+    let s = '';
+    for (const b of u8) s += b.toString(16).padStart(2, '0');
+    return s;
+  }
+  function random(n) { return globalThis.crypto.getRandomValues(new Uint8Array(n)); }
+
+  // Minuscole, spazi ridotti a uno e tolti ai bordi: la tastiera del telefono non cambia la chiave.
+  function normalizePhrase(p) {
+    return p.normalize('NFC').toLowerCase().trim().replace(/\s+/g, ' ');
+  }
+  async function baseKey(phrase) {
+    return subtle.importKey('raw', utf8.encode(normalizePhrase(phrase)), 'PBKDF2', false, ['deriveKey', 'deriveBits']);
+  }
+  const PBKDF2 = { name: 'PBKDF2', salt: SALT, iterations: ITERATIONS, hash: 'SHA-256' };
+  async function deriveKey(phrase) {
+    return subtle.deriveKey(PBKDF2, await baseKey(phrase), { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
+  async function deriveBits(phrase) {
+    return new Uint8Array(await subtle.deriveBits(PBKDF2, await baseKey(phrase), 256));
+  }
+  async function importRawKey(k) {
+    return subtle.importKey('raw', k, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+  }
+
+  function toBase64(u8) {
+    let s = '';
+    for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+  // Toglie solo quello che i siti e gli appunti possono aggiungere: BOM, spazi, a capo, spazi invisibili.
+  function cleanBase64(s) {
+    return s.replace(/[\s ​-‍⁠﻿]/g, '');
+  }
+  function fromBase64(s) {
+    const t = cleanBase64(s);
+    if (t.length === 0 || t.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(t)) throw new NcError('formato');
+    const bin = atob(t);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function looksEncrypted(s) {
+    const t = cleanBase64(s);
+    return t.length >= 1400 && t.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(t);
+  }
+
+  class NcError extends Error {}
+
+  async function encryptText(key, plain) {
+    const body = utf8.encode(plain);
+    const padded = new Uint8Array(Math.ceil(Math.max(1, body.length) / PAD) * PAD).fill(0x20);
+    padded.set(body);
+    const iv = random(NONCE);
+    const ct = new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv }, key, padded));
+    const out = new Uint8Array(NONCE + ct.length);
+    out.set(iv); out.set(ct, NONCE);
+    return toBase64(out);
+  }
+  async function decryptText(key, b64) {
+    const all = fromBase64(b64);
+    if (all.length < NONCE + TAG) throw new NcError('formato');
+    let pt;
+    try {
+      pt = await subtle.decrypt({ name: 'AES-GCM', iv: all.subarray(0, NONCE) }, key, all.subarray(NONCE));
+    } catch (e) { throw new NcError('chiave'); }
+    let text;
+    try { text = new TextDecoder('utf-8', { fatal: true }).decode(pt); } catch (e) { throw new NcError('formato'); }
+    return text.replace(/ +$/, '');
+  }
+
+  // v in UTC, "AAAA-MM-GG HH:MM:SSZ"; una riga v senza Z vale come UTC.
+  function readV(text) {
+    const m = V_LINE.exec(text);
+    if (!m) return null;
+    return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+  }
+  function formatV(ms) {
+    return new Date(ms).toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, 'Z');
+  }
+  // v = max(ora, v del testo di partenza + 1 s): non scende mai sotto il testo da cui si parte.
+  function stampV(text, baseMs, nowMs) {
+    const v = Math.max(Math.floor(nowMs / 1000) * 1000, baseMs == null ? 0 : baseMs + 1000);
+    const line = 'v=' + formatV(v);
+    const t = text.replace(/\r\n?/g, '\n');
+    return { text: ANY_V_LINE.test(t) ? t.replace(ANY_V_LINE, line) : line + '\n' + t, v };
+  }
+
+  function fileAad(fileId, index, last) {
+    const a = new Uint8Array(FILE_ID + 5);
+    a.set(fileId);
+    new DataView(a.buffer).setUint32(FILE_ID, index);
+    a[FILE_ID + 4] = last ? 1 : 0;
+    return a;
+  }
+  // Testata con il nome originale, tagliato a 255 byte senza spezzare un carattere.
+  function nameHeader(name) {
+    const cps = Array.from(name || '');
+    let n = utf8.encode(cps.join(''));
+    while (n.length > NAME_MAX) { cps.pop(); n = utf8.encode(cps.join('')); }
+    const h = new Uint8Array(6 + n.length);
+    h.set(NAME_MAGIC); h[4] = n.length >> 8; h[5] = n.length & 255; h.set(n, 6);
+    return h;
+  }
+  // Separa la testata dal primo blocco decifrato: { name, data }; name null per il formato precedente.
+  function splitName(pt) {
+    if (pt.length < 6 || NAME_MAGIC.some((b, i) => pt[i] !== b)) return { name: null, data: pt };
+    const l = (pt[4] << 8) | pt[5];
+    if (6 + l > pt.length) throw new NcError('formato');
+    let name;
+    try { name = new TextDecoder('utf-8', { fatal: true }).decode(pt.subarray(6, 6 + l)); } catch (e) { throw new NcError('formato'); }
+    return { name, data: pt.subarray(6 + l) };
+  }
+
+  // read(inizio, fine) -> Uint8Array; restituisce i pezzi del file cifrato. name null: formato precedente (solo prove).
+  async function encryptFile(key, size, read, progress, name) {
+    const head = name === null ? new Uint8Array(0) : nameHeader(name);
+    const total = head.length + size;
+    const readAll = async (a, b) => {
+      if (a >= head.length) return read(a - head.length, b - head.length);
+      const out = new Uint8Array(b - a);
+      out.set(head.subarray(a, Math.min(b, head.length)));
+      if (b > head.length) out.set(await read(0, b - head.length), head.length - a);
+      return out;
+    };
+    const fileId = random(FILE_ID);
+    const parts = [fileId];
+    const n = Math.max(1, Math.ceil(total / CHUNK));
+    for (let i = 0; i < n; i++) {
+      const pt = await readAll(i * CHUNK, Math.min(total, (i + 1) * CHUNK));
+      const iv = random(NONCE);
+      const ct = await subtle.encrypt({ name: 'AES-GCM', iv, additionalData: fileAad(fileId, i, i === n - 1) }, key, pt);
+      parts.push(iv, new Uint8Array(ct));
+      if (progress) progress(i + 1, n);
+    }
+    return parts;
+  }
+  // Restituisce { parts, name }: i pezzi del file in chiaro e il nome originale (null per il formato precedente).
+  async function decryptFile(key, size, read, progress) {
+    const block = NONCE + CHUNK + TAG;
+    if (size < FILE_ID + NONCE + TAG) throw new NcError('formato');
+    const fileId = new Uint8Array(await read(0, FILE_ID));
+    const n = Math.ceil((size - FILE_ID) / block);
+    const parts = [];
+    let name = null;
+    let pos = FILE_ID;
+    for (let i = 0; pos < size; i++) {
+      const end = Math.min(size, pos + block);
+      if (end - pos < NONCE + TAG) throw new NcError('formato');
+      const b = await read(pos, end);
+      let pt;
+      try {
+        pt = await subtle.decrypt({ name: 'AES-GCM', iv: b.subarray(0, NONCE), additionalData: fileAad(fileId, i, end === size) }, key, b.subarray(NONCE));
+      } catch (e) { throw new NcError(i === 0 ? 'chiave' : 'alterato'); }
+      let data = new Uint8Array(pt);
+      if (i === 0) ({ name, data } = splitName(data));
+      parts.push(data);
+      pos = end;
+      if (progress) progress(i + 1, n);
+    }
+    return { parts, name };
+  }
+  async function sha256Hex(data) {
+    return bytesToHex(new Uint8Array(await subtle.digest('SHA-256', data)));
+  }
+
+  // Impronta corta della chiave, come Get-ImprontaChiave di testo-comune.ps1: SHA-256("impronta" | K), primi 4 byte.
+  // Non è un segreto: dice se una frase dà la chiave giusta senza rivelarla.
+  async function keyPrint(bits) {
+    const tag = utf8.encode('impronta');
+    const d = new Uint8Array(tag.length + bits.length);
+    d.set(tag); d.set(bits, tag.length);
+    const h = new Uint8Array(await subtle.digest('SHA-256', d));
+    d.fill(0);
+    return bytesToHex(h.subarray(0, 4));
+  }
+  // Chiave e impronta con un solo PBKDF2; i byte della chiave si azzerano subito (resta solo la chiave non estraibile).
+  async function deriveKeyAndPrint(phrase) {
+    const bits = await deriveBits(phrase);
+    try { return { key: await importRawKey(bits), print: await keyPrint(bits) }; } finally { bits.fill(0); }
+  }
+
+  // Frase della sessione (02/12): in memoria resta solo la chiave verificata (non estraibile) con la sua impronta, mai la
+  // frase. expected = impronta della chiave giusta ('' = non impostata nella pagina: si verifica decifrando o ripetendo).
+  // key(frase): campo vuoto = chiave verificata, se c'è ('vuota' se non c'è); frase scritta = chiave nuova, rifiutata
+  // con 'frase' se l'impronta non corrisponde. checked = chiave già verificata; altrimenti pending va passato ad accept
+  // dopo una decifrazione riuscita o la frase ripetuta.
+  function phraseSession(expected, derive = deriveKeyAndPrint) {
+    let current = null;
+    return {
+      get verified() { return current !== null; },
+      forget() { current = null; },
+      accept(pending) { if (pending) current = pending; },
+      async key(phrase) {
+        if (!normalizePhrase(phrase)) {
+          if (current) return { key: current.key, ms: 0, checked: true, reused: true };
+          throw new NcError('vuota');
+        }
+        const t0 = performance.now();
+        const k = await derive(phrase);
+        const ms = performance.now() - t0;
+        if (current && k.print === current.print) return { key: current.key, ms, checked: true, reused: false };
+        if (expected) {
+          if (k.print !== expected) throw new NcError('frase');
+          current = k;
+          return { key: k.key, ms, checked: true, reused: false };
+        }
+        return { key: k.key, ms, checked: false, reused: false, pending: k };
+      },
+    };
+  }
+
+  return { SALT, ITERATIONS, PAD, CHUNK, NcError, normalizePhrase, deriveKey, deriveBits, importRawKey, encryptText,
+    decryptText, looksEncrypted, readV, formatV, stampV, encryptFile, decryptFile, sha256Hex, bytesToHex, hexToBytes,
+    toBase64, fromBase64, keyPrint, deriveKeyAndPrint, phraseSession };
+})();
+// NC-CORE-END
+
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const frase = $('frase'), ripeti = $('ripeti'), testo = $('testo'), stato = $('stato'), nota = $('notaFrase');
+  // Impronta corta della chiave giusta (8 cifre esadecimali, non è un segreto): la scrive pubblica.ps1 dal file della
+  // chiave. Vuota = la pagina non sa quale sia la frase giusta: cifrando con una frase mai verificata va ripetuta.
+  const IMPRONTA_CHIAVE = '94b27719';
+  // Frase verificata tenuta solo in memoria (02/12): mai in localStorage o sessionStorage; via con Dimentica frase o
+  // alla chiusura della pagina.
+  const session = NC.phraseSession(IMPRONTA_CHIAVE);
+  let baseV = null;          // v del testo decifrato, base della prossima cifratura
+  let busy = false;
+
+  function say(msg, kind) { stato.textContent = msg; stato.className = kind || ''; }
+  // Messaggi sulla frase: sotto il campo, neutri, mai in rosso.
+  function note(msg) { nota.textContent = msg; }
+  function secs(ms) { return (ms / 1000).toLocaleString('it-IT', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + ' s'; }
+  function localTime(ms) { return new Date(ms).toLocaleString('it-IT'); }
+
+  // Frase verificata: il campo si svuota (la frase non resta nella pagina), Cifra e Decifra usano la chiave in memoria.
+  function remembered() {
+    frase.value = ''; ripeti.value = '';
+    $('bloccoRipeti').hidden = true;
+    frase.placeholder = 'frase in memoria';
+    $('dimentica').hidden = false;
+    note('Frase verificata, tenuta in memoria finché la pagina resta aperta.');
+  }
+  function forgotten(msg) {
+    session.forget();
+    frase.value = ''; ripeti.value = '';
+    $('bloccoRipeti').hidden = true;
+    frase.placeholder = '';
+    $('dimentica').hidden = true;
+    note(msg);
+  }
+  async function keyFor() {
+    if (NC.normalizePhrase(frase.value)) say('Calcolo della chiave…');
+    const r = await session.key(frase.value);
+    if (r.checked && !r.reused) remembered();
+    return r;
+  }
+  // Solo con l'impronta vuota: cifrare con una frase mai verificata chiede di ripeterla, altrimenti un errore di battitura
+  // darebbe un testo che nessuno legge. Con l'impronta la frase è già verificata da keyFor.
+  function confirmNew(r) {
+    if (r.checked) return true;
+    const box = $('bloccoRipeti');
+    if (box.hidden) {
+      box.hidden = false; ripeti.value = ''; ripeti.focus();
+      note('Frase non ancora verificata: ripetila qui sotto e premi di nuovo Cifra.');
+      say('');
+      return false;
+    }
+    if (NC.normalizePhrase(ripeti.value) !== NC.normalizePhrase(frase.value)) {
+      note('Le due frasi sono diverse.');
+      say('');
+      return false;
+    }
+    session.accept(r.pending);
+    remembered();
+    return true;
+  }
+  function explain(e) {
+    if (e instanceof NC.NcError) {
+      if (e.message === 'chiave') {
+        return IMPRONTA_CHIAVE ? 'Non si decifra: il testo o il file è di un\'altra frase, oppure è alterato.'
+          : 'Non si decifra: frase sbagliata, oppure testo o file di un\'altra frase.';
+      }
+      if (e.message === 'alterato') return 'Il file è incompleto o alterato.';
+      return 'Il contenuto non è un testo cifrato completo: ricopialo per intero.';
+    }
+    return e && e.message ? e.message : String(e);
+  }
+  async function run(fn) {
+    if (busy) return;
+    busy = true;
+    document.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+    try { await fn(); } catch (e) {
+      if (e instanceof NC.NcError && (e.message === 'frase' || e.message === 'vuota')) {
+        note(e.message === 'frase' ? 'Frase errata.' : 'Scrivi la frase.');
+        say('');
+        if (e.message === 'frase') { frase.focus(); frase.select(); }
+      } else say(explain(e), 'errore');
+    }
+    finally { busy = false; document.querySelectorAll('button').forEach((b) => { b.disabled = false; }); }
+  }
+
+  // Aperta da un indirizzo che il browser non considera sicuro: senza WebCrypto non si cifra nulla.
+  if (!window.isSecureContext || !window.crypto || !crypto.subtle) {
+    say('Da questo indirizzo il browser non permette la cifratura (contesto non sicuro). Usa la pagina online o il PC.', 'errore');
+    document.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+    return;
+  }
+
+  frase.addEventListener('input', () => {
+    $('bloccoRipeti').hidden = true; ripeti.value = '';
+    note(session.verified && !frase.value ? 'Frase verificata, tenuta in memoria finché la pagina resta aperta.' : '');
+  });
+  $('dimentica').addEventListener('click', () => { forgotten('Frase dimenticata.'); say(''); frase.focus(); });
+  // chiusura della pagina (o pagina messa da parte dal browser): la chiave in memoria si cancella
+  window.addEventListener('pagehide', () => forgotten(''));
+  window.addEventListener('pageshow', (e) => { if (e.persisted) forgotten(''); });
+  $('mostra').addEventListener('change', (e) => {
+    const t = e.target.checked ? 'text' : 'password';
+    frase.type = t; ripeti.type = t;
+  });
+
+  function showTab(file) {
+    $('schedaTesto').setAttribute('aria-selected', String(!file));
+    $('schedaFile').setAttribute('aria-selected', String(file));
+    $('pannelloTesto').hidden = file;
+    $('pannelloFile').hidden = !file;
+    say('');
+  }
+  $('schedaTesto').addEventListener('click', () => showTab(false));
+  $('schedaFile').addEventListener('click', () => showTab(true));
+
+  // --- Testo ---
+  $('incolla').addEventListener('click', () => run(async () => {
+    try {
+      testo.value = await navigator.clipboard.readText();
+      say('Incollato: ' + testo.value.length + ' caratteri.');
+    } catch (e) {
+      say('Il browser non permette di leggere gli appunti: tieni premuto nel riquadro e scegli Incolla.', 'errore');
+    }
+  }));
+
+  $('decifra').addEventListener('click', () => run(async () => {
+    const r = await keyFor();
+    const { key, ms } = r;
+    const t0 = performance.now();
+    const plain = await NC.decryptText(key, testo.value);
+    const dms = performance.now() - t0;
+    if (!r.checked) { session.accept(r.pending); remembered(); }
+    baseV = NC.readV(plain);
+    testo.value = plain;
+    let msg = 'Decifrato.' + (ms ? ' Chiave ' + secs(ms) + ',' : '') + ' decifrazione ' + secs(dms) + '.';
+    if (baseV != null) {
+      msg += '\nv = ' + NC.formatV(baseV) + ' (ora locale ' + localTime(baseV) + ').';
+      if (baseV > Date.now() + 120000) msg += '\nAttenzione: la data v è nel futuro, l\'orologio di chi ha cifrato era avanti.';
+    }
+    say(msg + '\nModifica il testo, poi premi Cifra.', 'ok');
+  }));
+
+  $('cifra').addEventListener('click', () => run(async () => {
+    if (NC.looksEncrypted(testo.value)) throw new Error('Il riquadro contiene già un testo cifrato: premi prima Decifra.');
+    if (!testo.value.trim()) throw new Error('Il riquadro è vuoto.');
+    const r = await keyFor();
+    if (!confirmNew(r)) return;
+    const { key, ms } = r;
+    const stamped = NC.stampV(testo.value, baseV, Date.now());
+    const t0 = performance.now();
+    const out = await NC.encryptText(key, stamped.text);
+    // controllo: il testo appena cifrato si ridecifra uguale
+    const back = await NC.decryptText(key, out);
+    if (back !== stamped.text.replace(/ +$/, '')) throw new Error('Controllo fallito: il testo cifrato non si ridecifra uguale. Non usarlo.');
+    const cms = performance.now() - t0;
+    baseV = stamped.v;
+    testo.value = out;
+    say('Cifrato e ricontrollato.' + (ms ? ' Chiave ' + secs(ms) + ',' : '') + ' cifratura ' + secs(cms) + '.\nv = '
+      + NC.formatV(stamped.v) + ' (ora locale ' + localTime(stamped.v) + '), ' + out.length + ' caratteri.\nOra premi Copia.', 'ok');
+  }));
+
+  $('copia').addEventListener('click', () => run(async () => {
+    const v = testo.value;
+    if (!v) throw new Error('Il riquadro è vuoto.');
+    try {
+      await navigator.clipboard.writeText(v);
+    } catch (e) {
+      testo.focus(); testo.select();
+      if (!document.execCommand('copy')) throw new Error('Copia non riuscita: tieni premuto nel riquadro, Seleziona tutto, Copia.');
+    }
+    say('Copiato: ' + v.length + ' caratteri' + (NC.looksEncrypted(v) ? ' di testo cifrato.' : '. Attenzione: è il testo in chiaro.'),
+      NC.looksEncrypted(v) ? 'ok' : 'errore');
+  }));
+
+  // --- File ---
+  // Nome letto dal file decifrato: niente cartelle né caratteri non ammessi nei nomi dei file.
+  function safeName(n) {
+    if (!n) return null;
+    const s = n.replace(/[\u0000-\u001f\u007f\\/:*?"<>|]/g, '_').replace(/^[\s.]+|[\s.]+$/g, '').slice(0, 150);
+    return s || null;
+  }
+  function save(parts, name) {
+    const blob = new Blob(parts, { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 120000);
+    return blob;
+  }
+  async function processFile(encrypting) {
+    const f = $('file').files[0];
+    if (!f) throw new Error('Scegli un file.');
+    const r = await keyFor();
+    if (encrypting && !confirmNew(r)) return;
+    const { key, ms } = r;
+    const read = async (a, b) => new Uint8Array(await f.slice(a, b).arrayBuffer());
+    const progress = (i, n) => say((encrypting ? 'Cifratura' : 'Decifrazione') + ': blocco ' + i + ' di ' + n);
+    const t0 = performance.now();
+    // cifrando, il nome originale va nella parte cifrata; decifrando torna quello (01/12)
+    const res = encrypting ? { parts: await NC.encryptFile(key, f.size, read, progress, f.name) }
+      : await NC.decryptFile(key, f.size, read, progress);
+    const pms = performance.now() - t0;
+    if (!encrypting && !r.checked) { session.accept(r.pending); remembered(); }
+    const original = encrypting ? null : safeName(res.name);
+    const name = encrypting ? NC.bytesToHex(crypto.getRandomValues(new Uint8Array(6))) + '.bin'
+      : original || f.name.replace(/\.bin$/i, '') + '.apk';     // formato precedente senza nome: come prima
+    const blob = save(res.parts, name);
+    say('Elaborazione…');
+    const shaIn = await NC.sha256Hex(await f.arrayBuffer());
+    const shaOut = await NC.sha256Hex(await blob.arrayBuffer());
+    say((encrypting ? 'Cifrato' : 'Decifrato') + ' in ' + secs(pms) + (ms ? ' (chiave ' + secs(ms) + ')' : '') + '. Scaricato come ' + name
+      + (encrypting ? ' (il nome originale è dentro la parte cifrata)' : original ? ' (nome originale)' : ' (file del formato precedente, senza nome)')
+      + ' (' + (blob.size / 1048576).toLocaleString('it-IT', { maximumFractionDigits: 1 }) + ' MB).'
+      + '\nSHA-256 del file scelto: ' + shaIn.slice(0, 16) + '…'
+      + '\nSHA-256 del risultato:   ' + shaOut.slice(0, 16) + '…'
+      + (PHONE && f.size > PHONE_MAX ? '\nFile grandi solo da PC: dal telefono il download può non partire.' : ''), 'ok');
+  }
+  // Sul telefono i file grandi (APK) non si salvano in modo affidabile: si gestiscono solo dal PC.
+  const PHONE = /Android|iPhone|iPad/i.test(navigator.userAgent) || matchMedia('(pointer: coarse)').matches;
+  const PHONE_MAX = 5 * 1048576;
+  $('file').addEventListener('change', () => {
+    const f = $('file').files[0];
+    if (f && PHONE && f.size > PHONE_MAX) say('File grandi solo da PC: dal telefono usa solo file piccoli (qualche KB).', 'errore');
+    else say('');
+  });
+  $('cifraFile').addEventListener('click', () => run(() => processFile(true)));
+  $('decifraFile').addEventListener('click', () => run(() => processFile(false)));
+})();
+</script>
+</body>
+</html>
